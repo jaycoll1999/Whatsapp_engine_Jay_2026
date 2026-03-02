@@ -182,18 +182,42 @@ async function createConnection(deviceId) {
     return { socket, session, saveCreds };
 }
 
-// Notify backend about device status changes
-async function updateBackendStatus(deviceId, status) {
-    try {
-        log('info', `📡 Syncing status to backend for ${deviceId}: ${status}`);
-        await axios.patch(`http://localhost:8000/api/devices/${deviceId}/status`, {
-            status: status
-        });
-        log('info', `✅ Backend status synced successfully`);
-    } catch (err) {
-        const detail = err.response?.data?.detail || err.message;
-        log('error', `❌ Failed to sync status to backend: ${JSON.stringify(detail)}`);
+// Notify backend about device status changes with retry logic
+async function updateBackendStatus(deviceId, status, retries = 3) {
+    const backendUrl = process.env.BACKEND_URL || 'http://127.0.0.1:8000';
+    for (let i = 0; i < retries; i++) {
+        try {
+            log('info', `📡 [${i + 1}/${retries}] Syncing status to backend for ${deviceId}: ${status}`);
+            await axios.patch(`${backendUrl}/api/devices/${deviceId}/status`, {
+                status: status
+            }, { timeout: 5000 });
+            log('info', `✅ Backend status synced successfully`);
+            return true;
+        } catch (err) {
+            const detail = err.response?.data?.detail || err.message;
+            log('error', `⚠️ [${i + 1}/${retries}] Failed to sync status to backend: ${JSON.stringify(detail)}`);
+            if (i < retries - 1) await new Promise(r => setTimeout(r, 2000 * (i + 1)));
+        }
     }
+    return false;
+}
+
+// Health check to ensure backend is reachable
+async function waitForBackend(retries = 10) {
+    const backendUrl = process.env.BACKEND_URL || 'http://127.0.0.1:8000';
+    log('info', `🔍 Checking backend availability at ${backendUrl}...`);
+    for (let i = 0; i < retries; i++) {
+        try {
+            await axios.get(`${backendUrl}/health`, { timeout: 5000 });
+            log('info', `✅ Backend is UP and reachable.`);
+            return true;
+        } catch (err) {
+            log('warn', `⏳ [${i + 1}/${retries}] Backend not reachable yet. Retrying in 5s...`);
+            await new Promise(r => setTimeout(r, 5000));
+        }
+    }
+    log('error', `❌ Backend unreachable after ${retries} attempts. Engine starting anyway...`);
+    return false;
 }
 
 /* =========================
@@ -363,12 +387,20 @@ async function initSession(deviceId) {
                                 // Send to backend webhook
                                 try {
                                     log('info', `🚀 Forwarding to backend webhook...`);
-                                    const webhookRes = await axios.post('http://localhost:8000/api/webhooks/whatsapp/incoming', {
+                                    const backendUrl = process.env.BACKEND_URL || 'http://127.0.0.1:8000';
+                                    const webhookRes = await axios.post(`${backendUrl}/api/webhooks/whatsapp/incoming`, {
                                         device_id: deviceId,
+                                        remoteJid: remoteJid,
+                                        jid: remoteJid,
+                                        remote_jid: remoteJid,
                                         phone_number: phone,
+                                        phone: phone, // Dual support
                                         message: text,
+                                        push_name: msg.pushName || '',
+                                        message_id: msg.key.id,
+                                        from_me: msg.key.fromMe || false,
                                         timestamp: typeof msg.messageTimestamp === 'number' ? msg.messageTimestamp : Date.now() / 1000
-                                    });
+                                    }, { timeout: 10000 });
                                     log('info', `✅ Backend accepted message: ${JSON.stringify(webhookRes.data)}`);
                                 } catch (err) {
                                     log('error', `❌ Failed to send webhook to backend: ${err.message}`);
@@ -1006,14 +1038,41 @@ app.post('/session/:deviceId/file-caption', async (req, res) => {
         const normalizedPath = file_path.replace(/\\\\/g, '\\');
         log('info', `📤 [FILE_CAPTION_ENDPOINT] Normalized file path: ${normalizedPath}`);
 
+        // Fix phone number format for WhatsApp early
+        let formattedNumber = to;
+        if (!formattedNumber.includes('@')) {
+            // Remove any non-digit characters
+            formattedNumber = formattedNumber.replace(/\D/g, '');
+
+            // Ensure it has country code and add @s.whatsapp.net
+            if (!formattedNumber.startsWith('91') && formattedNumber.length === 10) {
+                formattedNumber = '91' + formattedNumber;
+            }
+            formattedNumber = formattedNumber + '@s.whatsapp.net';
+        }
+
+        log('info', `📤 [FILE_CAPTION_ENDPOINT] Original number: ${to}, Formatted: ${formattedNumber}`);
+
         // Check if file_path is a URL or local path
-        let fileData;
         if (normalizedPath.startsWith('http')) {
             log('info', `📤 [FILE_CAPTION_ENDPOINT] Processing URL file: ${normalizedPath}`);
-            // URL - send as document message
-            fileData = { document: { url: normalizedPath } };
+
+            // Detect type from extension or default to document
+            const ext = normalizedPath.split('?')[0].split('.').pop().toLowerCase();
+            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'];
+            const videoExts = ['mp4', 'avi', 'mov', 'mkv', '3gp', 'webm'];
+
+            let fileMessage;
+            if (imageExts.includes(ext)) {
+                fileMessage = { image: { url: normalizedPath }, caption: caption };
+            } else if (videoExts.includes(ext)) {
+                fileMessage = { video: { url: normalizedPath }, caption: caption };
+            } else {
+                fileMessage = { document: { url: normalizedPath }, caption: caption, fileName: normalizedPath.split('/').pop() || 'file' };
+            }
+
             try {
-                await session.socket.sendMessage(to, fileData);
+                await session.socket.sendMessage(formattedNumber, fileMessage);
                 log('info', `✅ [FILE_CAPTION_ENDPOINT] URL file sent successfully via WhatsApp`);
             } catch (whatsappError) {
                 log('error', `❌ [FILE_CAPTION_ENDPOINT] WhatsApp URL send failed: ${whatsappError.message}`);
@@ -1058,21 +1117,6 @@ app.post('/session/:deviceId/file-caption', async (req, res) => {
             log('info', `📤 [FILE_CAPTION_ENDPOINT] Sending via WhatsApp socket...`);
 
             try {
-                // Fix phone number format for WhatsApp
-                let formattedNumber = to;
-                if (!formattedNumber.includes('@')) {
-                    // Remove any non-digit characters
-                    formattedNumber = formattedNumber.replace(/\D/g, '');
-
-                    // Ensure it has country code and add @s.whatsapp.net
-                    if (!formattedNumber.startsWith('91')) {
-                        formattedNumber = '91' + formattedNumber;
-                    }
-                    formattedNumber = formattedNumber + '@s.whatsapp.net';
-                }
-
-                log('info', `📤 [FILE_CAPTION_ENDPOINT] Original number: ${to}, Formatted: ${formattedNumber}`);
-
                 // Detect file type from extension
                 const ext = (fileName || '').split('.').pop().toLowerCase();
                 const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'];
@@ -1119,16 +1163,6 @@ app.post('/session/:deviceId/file-caption', async (req, res) => {
                 // Try alternative approach - send as message with document
                 try {
                     log('info', `🔄 [FILE_CAPTION_ENDPOINT] Trying alternative document format...`);
-
-                    // Use same formatted number
-                    let formattedNumber = to;
-                    if (!formattedNumber.includes('@')) {
-                        formattedNumber = formattedNumber.replace(/\D/g, '');
-                        if (!formattedNumber.startsWith('91')) {
-                            formattedNumber = '91' + formattedNumber;
-                        }
-                        formattedNumber = formattedNumber + '@s.whatsapp.net';
-                    }
 
                     // Try with direct buffer and explicit filename
                     const altMessage = {
@@ -2052,9 +2086,29 @@ app.use('/api/*', (req, res) => {
     res.status(404).json({ error: 'API endpoint not found' });
 });
 
+/**
+ * Checks if backend is available before proceeding
+ */
+async function waitForBackend(maxRetries = 10) {
+    const backendUrl = process.env.BACKEND_URL || 'http://127.0.0.1:8000';
+    for (let i = 0; i < maxRetries; i++) {
+        try {
+            log('info', `🔍 [${i + 1}/${maxRetries}] Checking backend availability at ${backendUrl}/health...`);
+            await axios.get(`${backendUrl}/health`, { timeout: 3000 });
+            log('info', `✅ Backend is UP and reachable.`);
+            return true;
+        } catch (err) {
+            log('warn', `⚠️ Backend unreachable (${err.message}). Retrying in 5s...`);
+            await new Promise(r => setTimeout(r, 5000));
+        }
+    }
+    log('error', `🛑 Backend still unreachable after ${maxRetries} attempts. Proceeding with caution.`);
+    return false;
+}
+
 /* =========================
    STARTUP & INITIALIZATION
-========================= */
+   ========================= */
 async function startServer() {
     try {
         // Load baileys first
@@ -2067,10 +2121,13 @@ async function startServer() {
         }
 
         // Start Express server
-        app.listen(WHATSAPP_ENGINE_PORT, '0.0.0.0', () => {
+        app.listen(WHATSAPP_ENGINE_PORT, '0.0.0.0', async () => {
             log('info', `🚀 WhatsApp Engine Server STARTED`);
             log('info', `📡 Engine running on port ${WHATSAPP_ENGINE_PORT}`);
             log('info', `📱 WhatsApp Engine initialized`);
+
+            // Check if backend is available before restoring sessions
+            await waitForBackend(5);
 
             // Mark engine as initialized
             isEngineInitialized = true;
