@@ -189,7 +189,8 @@ async function updateBackendStatus(deviceId, status, retries = 3) {
         try {
             log('info', `📡 [${i + 1}/${retries}] Syncing status to backend for ${deviceId}: ${status}`);
             await axios.patch(`${backendUrl}/api/devices/${deviceId}/status`, {
-                status: status
+                status: status,
+                session_status: status
             }, { timeout: 5000 });
             log('info', `✅ Backend status synced successfully`);
             return true;
@@ -274,8 +275,51 @@ async function initSession(deviceId) {
                     await updateBackendStatus(deviceId, 'connected');
 
                     // Add store event listeners for chats and groups
-                    socket.ev.on('messaging-history:set', () => {
+                    socket.ev.on('messaging-history:set', async ({ chats, contacts, messages, isLatest }) => {
                         log('info', `📚 [STORE] Messaging history set for ${deviceId}`);
+                        try {
+                            // Forward historical messages that we might have missed
+                            if (messages && messages.length > 0) {
+                                log('info', `📥 Processing ${messages.length} historical messages from sync`);
+                                const backendUrl = process.env.BACKEND_URL || 'http://127.0.0.1:8000';
+
+                                for (const msg of messages) {
+                                    if (!msg.key.fromMe) {
+                                        const remoteJid = msg.key.remoteJid;
+                                        if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@g.us')) continue;
+
+                                        const phone = remoteJid.split('@')[0];
+                                        const text = msg.message?.conversation ||
+                                            msg.message?.extendedTextMessage?.text ||
+                                            msg.message?.imageMessage?.caption ||
+                                            '';
+
+                                        if (!text) continue;
+
+                                        try {
+                                            await axios.post(`${backendUrl}/api/webhooks/whatsapp/incoming`, {
+                                                device_id: deviceId,
+                                                remoteJid: remoteJid,
+                                                jid: remoteJid,
+                                                remote_jid: remoteJid,
+                                                phone_number: phone,
+                                                phone: phone,
+                                                message: text,
+                                                push_name: msg.pushName || '',
+                                                message_id: msg.key.id,
+                                                from_me: msg.key.fromMe || false,
+                                                timestamp: typeof msg.messageTimestamp === 'number' ? msg.messageTimestamp : Date.now() / 1000
+                                            }, { timeout: 10000 });
+                                        } catch (err) {
+                                            log('error', `❌ Failed to sync historical message to backend: ${err.message}`);
+                                        }
+                                    }
+                                }
+                                log('info', `✅ Finished processing historical messages`);
+                            }
+                        } catch (e) {
+                            log('error', 'Error processing messaging history', e);
+                        }
                     });
 
                     socket.ev.on('chats.set', () => {
@@ -445,6 +489,24 @@ async function initSession(deviceId) {
 }
 
 /* =========================
+   VALIDATE DEVICE IN BACKEND DB
+========================= */
+async function isDeviceInDatabase(deviceId) {
+    const backendUrl = process.env.BACKEND_URL || 'http://127.0.0.1:8000';
+    try {
+        const response = await axios.get(`${backendUrl}/api/devices/${deviceId}`, { timeout: 5000 });
+        return response.status === 200;
+    } catch (err) {
+        if (err.response && err.response.status === 404) {
+            return false;
+        }
+        // If backend is unreachable or other error, assume device exists to be safe
+        log('warn', `⚠️ Could not verify device ${deviceId} in backend: ${err.message}. Assuming it exists.`);
+        return true;
+    }
+}
+
+/* =========================
    AUTO-RESTORE SESSIONS
 ========================= */
 async function restoreSessions() {
@@ -462,7 +524,20 @@ async function restoreSessions() {
             if (deviceId.startsWith('.')) continue;
 
             try {
-                log('info', `🔄 Restoring session: ${deviceId}`);
+                // Validate device exists in backend database before restoring
+                const existsInDb = await isDeviceInDatabase(deviceId);
+                if (!existsInDb) {
+                    log('warn', `🗑️ Device ${deviceId} NOT found in database. Removing orphaned session...`);
+                    try {
+                        fs.rmSync(path.join(SESSION_DIR, deviceId), { recursive: true, force: true });
+                        log('info', `✅ Orphaned session directory deleted for: ${deviceId}`);
+                    } catch (rmErr) {
+                        log('error', `Failed to delete orphaned session dir for ${deviceId}`, rmErr);
+                    }
+                    continue;
+                }
+
+                log('info', `🔄 Restoring session: ${deviceId} (verified in database)`);
                 await initSession(deviceId);
             } catch (e) {
                 log('error', `Failed to restore ${deviceId}`, e);
@@ -536,6 +611,16 @@ app.get('/session/:deviceId/qr', async (req, res) => {
 
     // Auto-initialize if session doesn't exist
     if (!session) {
+        // Validate device exists in database before initializing
+        const existsInDb = await isDeviceInDatabase(deviceId);
+        if (!existsInDb) {
+            log('warn', `❌ QR requested for device ${deviceId} which does NOT exist in database. Rejecting.`);
+            return res.status(404).json({
+                status: 'error',
+                message: 'Device not found in database'
+            });
+        }
+
         log('info', `Auto-initializing session for: ${deviceId}`);
         try {
             await initSession(deviceId);
@@ -611,6 +696,16 @@ app.post('/session/:deviceId/start', async (req, res) => {
         let session = sessions.get(deviceId);
 
         if (!session) {
+            // Validate device exists in database before starting
+            const existsInDb = await isDeviceInDatabase(deviceId);
+            if (!existsInDb) {
+                log('warn', `❌ Session start requested for device ${deviceId} which does NOT exist in database. Rejecting.`);
+                return res.status(404).json({
+                    status: 'error',
+                    message: 'Device not found in database'
+                });
+            }
+
             // initSession is async and will set up the connection
             await initSession(deviceId);
             session = sessions.get(deviceId);
@@ -686,9 +781,9 @@ app.post('/session/:deviceId/message', async (req, res) => {
 
     // Generate immediate response with pending message ID
     const pendingMessageId = `pending_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const jid = to.includes('@s.whatsapp.net') || to.includes('@g.us')
-        ? to
-        : `${to}@s.whatsapp.net`;
+    // Preserve any valid JID suffix. Previously this only preserved @s.whatsapp.net and @g.us,
+    // which caused @lid JIDs (e.g. 211067695300766@lid) to be wrongly converted to @s.whatsapp.net.
+    const jid = to.includes('@') ? to : `${to}@s.whatsapp.net`;
 
     // Send immediate response
     immediateResponse('success', {
